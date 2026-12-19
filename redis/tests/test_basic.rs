@@ -117,6 +117,23 @@ mod basic {
     }
 
     #[test]
+    #[cfg(feature = "bytes")]
+    fn test_bytes_args() {
+        let ctx = TestContext::new();
+        let mut con = ctx.connection();
+        let key = bytes::Bytes::from(vec![b'k'; 16 * 1024]);
+        let value = bytes::Bytes::from(vec![b'v'; 1024 * 1024]);
+
+        redis::cmd("SET")
+            .arg(key.clone())
+            .arg(value.clone())
+            .exec(&mut con)
+            .unwrap();
+        let res: Vec<u8> = redis::cmd("GET").arg(&key[..]).query(&mut con).unwrap();
+        assert_eq!(res, value);
+    }
+
+    #[test]
     fn test_can_authenticate_with_username_and_password() {
         let ctx = TestContext::new();
         let mut con = ctx.connection();

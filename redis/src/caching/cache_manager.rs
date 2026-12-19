@@ -109,6 +109,10 @@ impl CacheManager {
     }
 
     pub(crate) fn get_cached_cmd<'a>(&self, cmd: &'a Cmd) -> PrepCacheItem<'a> {
+        // The cache keys on the command's data buffer, which doesn't hold shared arguments.
+        if cmd.has_shared_args() {
+            return PrepCacheItem::NotCacheable;
+        }
         match self.cache_config.mode {
             CacheMode::All => self.get_cached_cmd_inner(cmd),
             CacheMode::OptIn => {

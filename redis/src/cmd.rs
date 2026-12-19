@@ -82,6 +82,11 @@ pub struct Cmd {
     pub(crate) data: Vec<u8>,
     // Arg::Simple contains the offset that marks the end of the argument
     args: Vec<Arg<usize>>,
+    // Large arguments that were passed as `Bytes`, with their index in `args`, in order. Each
+    // takes up an empty span of `data`, and is kept as it is so that an async connection can
+    // write it without copying it.
+    #[cfg(feature = "aio")]
+    shared: Vec<(usize, Bytes)>,
     cursor: Option<u64>,
     // If it's true command's response won't be read from socket. Useful for Pub/Sub.
     no_response: bool,
@@ -95,7 +100,17 @@ impl std::fmt::Debug for Cmd {
         let mut debug_struct = f.debug_struct("Cmd");
         debug_struct
             .field("data", &String::from_utf8_lossy(&self.data).as_ref())
-            .field("args", &self.args)
+            .field("args", &self.args);
+        #[cfg(feature = "aio")]
+        debug_struct.field(
+            "shared",
+            &self
+                .shared
+                .iter()
+                .map(|(index, bytes)| (index, bytes.len()))
+                .collect::<Vec<_>>(),
+        );
+        debug_struct
             .field("cursor", &self.cursor)
             .field("no_response", &self.no_response);
 
@@ -339,23 +354,28 @@ fn write_command<'a, I>(cmd: &mut Vec<u8>, args: I, cursor: u64)
 where
     I: IntoIterator<Item = Arg<&'a [u8]>> + Clone + ExactSizeIterator,
 {
-    let mut buf = ::itoa::Buffer::new();
+    write_header(cmd, b'*', args.len());
+    write_args(cmd, args, cursor);
+}
 
-    cmd.extend_from_slice(b"*");
-    cmd.extend_from_slice(buf.format(args.len()).as_bytes());
+/// Writes the header of an array (`*`) or of a bulk string (`$`) of `len` elements or bytes.
+#[inline]
+fn write_header(cmd: &mut Vec<u8>, marker: u8, len: usize) {
+    cmd.push(marker);
+    cmd.extend_from_slice(::itoa::Buffer::new().format(len).as_bytes());
     cmd.extend_from_slice(b"\r\n");
+}
 
+/// Writes each of `args` as a bulk string.
+#[inline]
+fn write_args<'a>(cmd: &mut Vec<u8>, args: impl IntoIterator<Item = Arg<&'a [u8]>>, cursor: u64) {
     let mut cursor_bytes = itoa::Buffer::new();
     for item in args {
         let bytes = match item {
             Arg::Cursor => cursor_bytes.format(cursor).as_bytes(),
             Arg::Simple(val) => val,
         };
-
-        cmd.extend_from_slice(b"$");
-        cmd.extend_from_slice(buf.format(bytes.len()).as_bytes());
-        cmd.extend_from_slice(b"\r\n");
-
+        write_header(cmd, b'$', bytes.len());
         cmd.extend_from_slice(bytes);
         cmd.extend_from_slice(b"\r\n");
     }
@@ -402,6 +422,15 @@ impl RedisWrite for Cmd {
         }
         self.data.reserve(capacity);
         self.args.reserve(args);
+    }
+
+    #[cfg(feature = "aio")]
+    fn write_shared_arg(&mut self, arg: Bytes) {
+        if arg.len() < crate::parser::MIN_LEN_TO_REUSE {
+            return self.write_arg(&arg);
+        }
+        self.shared.push((self.args.len(), arg));
+        self.args.push(Arg::Simple(self.data.len()));
     }
 
     #[cfg(feature = "bytes")]
@@ -488,6 +517,8 @@ impl Cmd {
         Self {
             data: vec![],
             args: vec![],
+            #[cfg(feature = "aio")]
+            shared: Vec::new(),
             cursor: None,
             no_response: false,
             skip_concurrency_limit: false,
@@ -501,6 +532,8 @@ impl Cmd {
         Self {
             data: Vec::with_capacity(size_of_data),
             args: Vec::with_capacity(arg_count),
+            #[cfg(feature = "aio")]
+            shared: Vec::new(),
             cursor: None,
             no_response: false,
             skip_concurrency_limit: false,
@@ -537,6 +570,8 @@ impl Cmd {
     pub fn clear(&mut self) {
         self.data.clear();
         self.args.clear();
+        #[cfg(feature = "aio")]
+        self.shared.clear();
         self.cursor = None;
         self.no_response = false;
         self.skip_concurrency_limit = false;
@@ -760,15 +795,26 @@ impl Cmd {
     /// Returns an iterator over the arguments in this command (including the command name itself)
     pub fn args_iter(&self) -> impl Clone + ExactSizeIterator<Item = Arg<&[u8]>> {
         let mut prev = 0;
-        self.args.iter().map(move |arg| match *arg {
-            Arg::Simple(i) => {
-                let arg = Arg::Simple(&self.data[prev..i]);
-                prev = i;
-                arg
-            }
+        #[cfg(feature = "aio")]
+        let mut shared = self.shared.iter().peekable();
+        self.args
+            .iter()
+            .enumerate()
+            .map(move |(index, arg)| match *arg {
+                Arg::Simple(i) => {
+                    let arg = &self.data[prev..i];
+                    prev = i;
+                    #[cfg(feature = "aio")]
+                    if let Some((_, bytes)) = shared.next_if(|(at, _)| *at == index) {
+                        return Arg::Simple(&bytes[..]);
+                    }
+                    #[cfg(not(feature = "aio"))]
+                    let _ = index;
+                    Arg::Simple(arg)
+                }
 
-            Arg::Cursor => Arg::Cursor,
-        })
+                Arg::Cursor => Arg::Cursor,
+            })
     }
 
     // Get a reference to the argument at `idx`
@@ -776,6 +822,10 @@ impl Cmd {
     pub(crate) fn arg_idx(&self, idx: usize) -> Option<&[u8]> {
         if idx >= self.args.len() {
             return None;
+        }
+        #[cfg(feature = "aio")]
+        if let Ok(pos) = self.shared.binary_search_by_key(&idx, |(at, _)| *at) {
+            return Some(&self.shared[pos].1);
         }
 
         let start = if idx == 0 {
@@ -828,6 +878,37 @@ impl Cmd {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.args.is_empty()
+    }
+
+    /// Returns whether the command holds arguments that are not in its data buffer.
+    #[cfg(all(feature = "aio", any(feature = "cache-aio", test)))]
+    pub(crate) fn has_shared_args(&self) -> bool {
+        !self.shared.is_empty()
+    }
+
+    /// Returns the packed command, with its shared arguments as pieces of their own.
+    #[cfg(feature = "aio")]
+    pub(crate) fn packed_command(&self) -> PackedCommand {
+        if self.shared.is_empty() {
+            return self.get_packed_command().into();
+        }
+        let cursor = self.cursor.unwrap_or(0);
+        let mut pieces = Vec::with_capacity(2 * self.shared.len() + 1);
+        let mut tail = Vec::new();
+        write_header(&mut tail, b'*', self.args.len());
+        let mut args = self.args_iter();
+        let mut next = 0;
+        for (index, bytes) in &self.shared {
+            write_args(&mut tail, args.by_ref().take(index - next), cursor);
+            args.next();
+            write_header(&mut tail, b'$', bytes.len());
+            pieces.push(Bytes::from(std::mem::take(&mut tail)));
+            pieces.push(bytes.clone());
+            tail.extend_from_slice(b"\r\n");
+            next = index + 1;
+        }
+        write_args(&mut tail, args, cursor);
+        PackedCommand { pieces, tail }
     }
 }
 
@@ -1124,6 +1205,64 @@ mod tests {
         c2.write_arg(b"");
 
         assert_practical_equivalent(c1, c2);
+    }
+
+    #[test]
+    #[cfg(feature = "aio")]
+    fn test_cmd_bytes_args_read_like_copied_args() {
+        let key = Bytes::from(vec![b'k'; crate::parser::MIN_LEN_TO_REUSE]);
+        let value = Bytes::from(vec![b'v'; crate::parser::MIN_LEN_TO_REUSE + 1]);
+        let mut shared = cmd("SET");
+        shared
+            .arg(key.clone())
+            .arg("EX")
+            .cursor_arg(7)
+            .arg(value.clone())
+            .arg(Bytes::from_static(b"small"));
+        let mut copied = cmd("SET");
+        copied
+            .arg(&key[..])
+            .arg("EX")
+            .cursor_arg(7)
+            .arg(&value[..])
+            .arg("small");
+
+        // Only the arguments of at least `MIN_LEN_TO_REUSE` bytes are kept out of `data`.
+        assert_eq!(shared.shared.len(), 2);
+        assert_practical_equivalent(shared.clone(), copied.clone());
+
+        let packed = shared.packed_command();
+        assert_eq!(
+            [packed.pieces.concat(), packed.tail].concat(),
+            copied.get_packed_command()
+        );
+        assert!(packed.pieces.iter().any(|p| p.as_ptr() == value.as_ptr()));
+
+        let mut shared_pipe = crate::pipe();
+        shared_pipe.add_command(shared.clone());
+        let mut copied_pipe = crate::pipe();
+        copied_pipe.add_command(copied.clone());
+        assert_eq!(
+            shared_pipe.get_packed_pipeline(),
+            copied_pipe.get_packed_pipeline()
+        );
+
+        #[cfg(feature = "cluster")]
+        {
+            use crate::cluster_handling::routing::RoutingInfo;
+            assert_eq!(shared.arg_idx(1), Some(&key[..]));
+            assert_eq!(shared.arg_idx(2), Some(&b"EX"[..]));
+            assert_eq!(shared.arg_idx(4), Some(&value[..]));
+            assert_eq!(
+                RoutingInfo::for_routable(&shared),
+                RoutingInfo::for_routable(&copied)
+            );
+        }
+
+        assert!(!format!("{shared:?}").contains("vvvv"));
+        shared.clear();
+        assert!(!shared.has_shared_args());
+        assert_eq!(shared.get_packed_command(), Vec::<u8>::new());
     }
 
     #[test]

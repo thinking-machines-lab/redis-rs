@@ -66,6 +66,27 @@ mod cluster_async {
     }
 
     #[async_test]
+    async fn test_async_cluster_bytes_args() {
+        let cluster = TestClusterContext::new();
+        let mut connection = cluster.async_connection().await;
+        let key = bytes::Bytes::from(vec![b'k'; 16 * 1024]);
+        let value = bytes::Bytes::from(vec![b'v'; 1024 * 1024]);
+
+        cmd("SET")
+            .arg(key.clone())
+            .arg(value.clone())
+            .exec_async(&mut connection)
+            .await
+            .unwrap();
+        let res: Vec<u8> = cmd("GET")
+            .arg(&key[..])
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(res, value);
+    }
+
+    #[async_test]
     async fn test_async_cluster_numbered_database() {
         run_test_if_version_supported!(VALKEY_9_0);
 

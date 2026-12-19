@@ -1021,6 +1021,15 @@ pub trait RedisWrite {
             writer: Box::new(self.writer_for_next_arg()),
         }
     }
+
+    /// Accepts an argument held in a [`bytes::Bytes`].
+    ///
+    /// Implementors may keep `arg` as it is instead of copying it. The default implementation
+    /// copies it with [`write_arg`](Self::write_arg).
+    #[cfg(feature = "bytes")]
+    fn write_shared_arg(&mut self, arg: bytes::Bytes) {
+        self.write_arg(&arg);
+    }
 }
 
 impl RedisWrite for Vec<Vec<u8>> {
@@ -1304,6 +1313,24 @@ impl ToRedisArgs for &str {
 }
 
 impl ToSingleRedisArg for &str {}
+
+/// A command sent on a multiplexed connection, or on a connection built on one, writes a `Bytes`
+/// argument of at least 8 KiB without copying it if the transport supports vectored writes, as
+/// Tokio's TCP, Unix and rustls transports do, and the command has at most 31 such arguments.
+/// Otherwise the command is copied, as are pipelines and commands a cluster connection splits
+/// across nodes.
+#[cfg(feature = "bytes")]
+impl ToRedisArgs for bytes::Bytes {
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
+        out.write_shared_arg(self.clone());
+    }
+}
+
+#[cfg(feature = "bytes")]
+impl ToSingleRedisArg for bytes::Bytes {}
 
 impl<'a, T> ToRedisArgs for Cow<'a, T>
 where

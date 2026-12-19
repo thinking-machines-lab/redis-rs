@@ -19,6 +19,10 @@ const MAX_IO_SLICES: usize = 64;
 /// A [`Framed`] connection that, on a transport with vectored writes, writes each piece of a
 /// command that is at least [`MIN_LEN_TO_REUSE`] bytes long from its own allocation, in the same
 /// write as the write buffer. Other transports get the whole command copied into the write buffer.
+///
+/// A command with more pieces than fit in one vectored write is copied once, with the write
+/// buffer, into a temporary buffer of its full size, as `Framed` would copy it into the write
+/// buffer, and that buffer is freed when it has been written.
 pub(crate) struct CommandFramed<T> {
     framed: Framed<T, ValueCodec>,
     // The pieces of the command being sent to write after the contents of the write buffer, in
@@ -124,6 +128,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<PackedCommand> for CommandFramed<T>
         if !buffered.is_empty() {
             this.queued.push_front(buffered);
         }
+        if this.queued.len() > MAX_IO_SLICES {
+            let len = this.queued.iter().map(Bytes::len).sum();
+            let mut coalesced = Vec::with_capacity(len);
+            for piece in this.queued.drain(..) {
+                coalesced.extend_from_slice(&piece);
+            }
+            this.queued.push_back(coalesced.into());
+        }
         ready!(this.poll_write_queued(cx))?;
         ready!(Pin::new(this.framed.get_mut()).poll_flush(cx))?;
         Poll::Ready(Ok(()))
@@ -227,8 +239,8 @@ mod tests {
         ))
     }
 
-    fn large(byte: u8) -> Vec<u8> {
-        vec![byte; 4 * MIN_LEN_TO_REUSE]
+    fn large(byte: u8) -> Bytes {
+        Bytes::from(vec![byte; 4 * MIN_LEN_TO_REUSE])
     }
 
     #[rstest]
@@ -238,16 +250,24 @@ mod tests {
         #[values(false, true)] vectored: bool,
     ) {
         let small = cmd("GET").arg("key").clone();
-        let large_a = cmd("SET").arg("key").arg(&large(b'a')[..]).clone();
-        let large_b = cmd("SET").arg("key").arg(&large(b'b')[..]).clone();
-        let commands = [&small, &large_a, &small, &large_b, &large_a, &small];
+        let shared = cmd("SET")
+            .arg("key")
+            .arg(large(b'a'))
+            .arg("EX")
+            .arg(10)
+            .clone();
+        let mut two_shared = cmd("MSET");
+        two_shared
+            .arg("a")
+            .arg(large(b'b'))
+            .arg("b")
+            .arg(large(b'c'));
+        let plain = cmd("SET").arg("key").arg(&large(b'd')[..]).clone();
+        let commands = [&small, &shared, &small, &two_shared, &plain, &small];
 
         let mut framed = framed(max_write, vectored);
         for command in commands {
-            framed
-                .feed(command.get_packed_command().into())
-                .await
-                .unwrap();
+            framed.feed(command.packed_command()).await.unwrap();
         }
         framed.flush().await.unwrap();
 
@@ -294,23 +314,95 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn writes_shared_arguments_from_their_own_allocation(
+        #[values(false, true)] vectored: bool,
+    ) {
+        let value = large(b'a');
+        let mut framed = framed(usize::MAX, vectored);
+        framed
+            .send(cmd("SET").arg("key").arg(value.clone()).packed_command())
+            .await
+            .unwrap();
+
+        let recorder = framed.framed.get_ref();
+        assert_eq!(recorder.slices.contains(&value.as_ptr()), vectored);
+        assert_eq!(recorder.writes, 1);
+    }
+
+    // An MSET of `values` large values is written as `2 * values + 1` slices: its header with the
+    // first key, each value, the header between values and the final CRLF.
+    fn mset(values: usize) -> (crate::Cmd, Vec<Bytes>) {
+        let values: Vec<Bytes> = (0..values).map(|i| large(i as u8)).collect();
+        let mut command = cmd("MSET");
+        for value in &values {
+            command.arg("k").arg(value.clone());
+        }
+        (command, values)
+    }
+
+    #[tokio::test]
+    async fn writes_command_that_fits_in_one_vectored_write_without_copying() {
+        let (command, values) = mset((MAX_IO_SLICES - 1) / 2);
+        let mut framed = framed(usize::MAX, true);
+        framed.send(command.packed_command()).await.unwrap();
+
+        let recorder = framed.framed.get_ref();
+        assert_eq!(recorder.writes, 1);
+        assert_eq!(recorder.slices.len(), MAX_IO_SLICES - 1);
+        assert!(
+            values
+                .iter()
+                .all(|value| recorder.slices.contains(&value.as_ptr()))
+        );
+        assert_eq!(recorder.written, command.get_packed_command());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn writes_command_with_too_many_pieces_from_one_buffer(
+        #[values(7, MIN_LEN_TO_REUSE + 3, usize::MAX)] max_write: usize,
+    ) {
+        let (command, values) = mset(MAX_IO_SLICES / 2);
+        let small = cmd("GET").arg("key").get_packed_command();
+        let mut framed = framed(max_write, true);
+        framed.feed(small.clone().into()).await.unwrap();
+        framed.feed(command.packed_command()).await.unwrap();
+        framed.flush().await.unwrap();
+
+        let recorder = framed.framed.get_ref();
+        let expected = [small, command.get_packed_command()].concat();
+        assert_eq!(recorder.written, expected);
+        if max_write == usize::MAX {
+            assert_eq!(recorder.writes, 1);
+        }
+        assert!(
+            !values
+                .iter()
+                .any(|value| recorder.slices.contains(&value.as_ptr()))
+        );
+        assert_eq!(framed.queued.capacity(), 0);
+        assert!(framed.framed.write_buffer().is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn write_buffer_does_not_keep_large_commands(#[values(1, usize::MAX)] max_write: usize) {
-        let command = cmd("SET")
-            .arg("key")
-            .arg(&large(b'a')[..])
-            .get_packed_command();
+        let plain = cmd("SET").arg("key").arg(&large(b'a')[..]).clone();
+        let shared = cmd("SET").arg("key").arg(large(b'b')).clone();
         let pipeline = crate::pipe()
-            .cmd("SET")
-            .arg("key")
-            .arg(&large(b'b')[..])
+            .add_command(shared.clone())
             .cmd("GET")
             .arg("key")
             .get_packed_pipeline();
         let mut framed = framed(max_write, true);
         let initial = framed.framed.write_buffer().capacity();
 
-        for packed in [command, pipeline] {
-            framed.send(packed.into()).await.unwrap();
+        for packed in [
+            plain.packed_command(),
+            shared.packed_command(),
+            pipeline.into(),
+        ] {
+            framed.send(packed).await.unwrap();
             assert_eq!(framed.queued.capacity(), 0);
             assert!(framed.framed.write_buffer().is_empty());
             framed.framed.write_buffer_mut().reserve(1);

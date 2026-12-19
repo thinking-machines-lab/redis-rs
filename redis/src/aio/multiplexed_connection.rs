@@ -975,7 +975,7 @@ impl MultiplexedConnection {
         }
         self.pipeline
             .send_recv(
-                cmd.get_packed_command().into(),
+                cmd.packed_command(),
                 None,
                 self.response_timeout,
                 cmd.is_no_response(),

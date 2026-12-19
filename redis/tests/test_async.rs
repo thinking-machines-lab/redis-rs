@@ -76,6 +76,33 @@ mod basic_async {
     }
 
     #[async_test]
+    async fn test_bytes_args(mut con: impl AsyncCommands) {
+        let key = bytes::Bytes::from(vec![b'k'; 16 * 1024]);
+        let value = bytes::Bytes::from((0..1024 * 1024).map(|i| i as u8).collect::<Vec<u8>>());
+        let small = bytes::Bytes::from_static(b"small");
+
+        let () = con.set(key.clone(), value.clone()).await.unwrap();
+        let () = redis::cmd("MSET")
+            .arg("key2")
+            .arg(value.slice(1..))
+            .arg("key3")
+            .arg(small.clone())
+            .exec_async(&mut con)
+            .await
+            .unwrap();
+        let (first, second, third): (Vec<u8>, Vec<u8>, Vec<u8>) = pipe()
+            .get(&key[..])
+            .get("key2")
+            .get("key3")
+            .query_async(&mut con)
+            .await
+            .unwrap();
+        assert_eq!(first, value);
+        assert_eq!(second, value[1..]);
+        assert_eq!(third, small);
+    }
+
+    #[async_test]
     async fn test_no_response_skips_response_even_on_error(mut con: impl ConnectionLike) {
         redis::cmd("SET")
             .arg("key")

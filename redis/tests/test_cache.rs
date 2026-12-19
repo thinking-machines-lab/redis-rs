@@ -92,6 +92,44 @@ async fn test_cache_basic(test_with_optin: bool) {
     assert_invalidate!(&con, 1);
 }
 
+// The cache keys on the command's data buffer, which doesn't hold large `Bytes` arguments.
+#[async_test]
+async fn test_cache_tells_apart_large_bytes_arguments() {
+    let ctx = TestContext::new();
+    if !ctx.protocol.supports_resp3() {
+        return;
+    }
+    let mut con = ctx
+        .async_connection_with_cache_config(CacheConfig::default())
+        .await
+        .unwrap();
+    let field_a = bytes::Bytes::from(vec![b'a'; 16 * 1024]);
+    let field_b = bytes::Bytes::from(vec![b'b'; 16 * 1024]);
+    let () = con
+        .hset_multiple("key", &[(&field_a[..], "1"), (&field_b[..], "2")])
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let a: String = con.hget("key", field_a.clone()).await.unwrap();
+        let b: String = con.hget("key", field_b.clone()).await.unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("1", "2"));
+    }
+    for _ in 0..2 {
+        let (a,): (String,) = redis::pipe()
+            .hget("key", field_a.clone())
+            .query_async(&mut con)
+            .await
+            .unwrap();
+        let (b,): (String,) = redis::pipe()
+            .hget("key", field_b.clone())
+            .query_async(&mut con)
+            .await
+            .unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("1", "2"));
+    }
+}
+
 #[async_test]
 async fn test_cache_mget() {
     let ctx = TestContext::new();
