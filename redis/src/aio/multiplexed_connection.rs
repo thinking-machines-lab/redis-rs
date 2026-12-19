@@ -1,6 +1,6 @@
 use super::{
     AsyncPushSender, ConnectionLike, Runtime, SharedHandleContainer, SubscribeLikeCommand,
-    TaskHandle, send_subscribe_like_command,
+    TaskHandle, command_framed::CommandFramed, send_subscribe_like_command,
 };
 #[cfg(feature = "cache-aio")]
 use crate::caching::{CacheManager, CacheStatistics, PrepCacheItem};
@@ -11,7 +11,7 @@ use crate::{
     ToRedisArgs,
     aio::setup_connection,
     check_resp3,
-    cmd::Cmd,
+    cmd::{Cmd, PackedCommand},
     errors::{ErrorKind, RedisError, closed_connection_error},
     parser::ValueCodec,
     types::{RedisFuture, RedisResult, Value},
@@ -147,7 +147,7 @@ impl InFlight {
 
 // A single message sent through the pipeline
 struct PipelineMessage {
-    input: Vec<u8>,
+    input: PackedCommand,
     // If `output` is None, then the caller doesn't expect to receive an answer.
     output: Option<PipelineOutput>,
     // If `None`, this is a single request, not a pipeline of multiple requests.
@@ -227,7 +227,7 @@ where
         #[cfg(feature = "cache-aio")] cache_manager: Option<CacheManager>,
     ) -> Self
     where
-        T: Sink<Vec<u8>, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<PackedCommand, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
     {
         Self {
             sink_stream,
@@ -466,7 +466,7 @@ where
 
 impl<T> Sink<PipelineMessage> for PipelineSink<T>
 where
-    T: Sink<Vec<u8>, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+    T: Sink<PackedCommand, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
 {
     type Error = ();
 
@@ -592,7 +592,7 @@ impl Pipeline {
         buffer_size: usize,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<Vec<u8>, Error = RedisError>,
+        T: Sink<PackedCommand, Error = RedisError>,
         T: Stream<Item = RedisResult<Value>>,
         T: Unpin + Send + 'static,
     {
@@ -614,7 +614,7 @@ impl Pipeline {
 
     async fn send_recv(
         &mut self,
-        input: Vec<u8>,
+        input: PackedCommand,
         // If `None`, this is a single request, not a pipeline of multiple requests.
         // If `Some`, the value inside defines how the response should look like
         expectation: Option<PipelineResponseExpectation>,
@@ -854,7 +854,7 @@ impl MultiplexedConnection {
 
         let subscriptions = config.subscription_tracker.clone().unwrap_or_default();
         let (pipeline, driver) = Pipeline::new(
-            codec,
+            CommandFramed::new(codec),
             config.push_sender,
             subscriptions,
             #[cfg(feature = "cache-aio")]
@@ -957,7 +957,7 @@ impl MultiplexedConnection {
                     let result = self
                         .pipeline
                         .send_recv(
-                            pipeline.get_packed_pipeline(),
+                            pipeline.get_packed_pipeline().into(),
                             Some(PipelineResponseExpectation::pipeline(
                                 0,
                                 pipeline.commands.len(),
@@ -975,7 +975,7 @@ impl MultiplexedConnection {
         }
         self.pipeline
             .send_recv(
-                cmd.get_packed_command(),
+                cmd.get_packed_command().into(),
                 None,
                 self.response_timeout,
                 cmd.is_no_response(),
@@ -1032,7 +1032,7 @@ impl MultiplexedConnection {
             let result = self
                 .pipeline
                 .send_recv(
-                    pipeline.get_packed_pipeline(),
+                    pipeline.get_packed_pipeline().into(),
                     Some(PipelineResponseExpectation::pipeline(
                         skipped_response_count,
                         expected_response_count,
@@ -1052,7 +1052,7 @@ impl MultiplexedConnection {
         let value = self
             .pipeline
             .send_recv(
-                cmd.get_packed_pipeline(),
+                cmd.get_packed_pipeline().into(),
                 Some(expectation),
                 self.response_timeout,
                 false,

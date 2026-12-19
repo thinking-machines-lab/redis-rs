@@ -1,4 +1,6 @@
 #[cfg(feature = "aio")]
+use bytes::Bytes;
+#[cfg(feature = "aio")]
 use futures_util::{
     Stream, StreamExt,
     future::BoxFuture,
@@ -826,6 +828,31 @@ impl Cmd {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.args.is_empty()
+    }
+}
+
+/// An encoded command or pipeline, as the async connections write it: each of `pieces`, then
+/// `tail`.
+#[cfg(feature = "aio")]
+pub(crate) struct PackedCommand {
+    pub(crate) pieces: Vec<Bytes>,
+    pub(crate) tail: Vec<u8>,
+}
+
+#[cfg(feature = "aio")]
+impl PackedCommand {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pieces.is_empty() && self.tail.is_empty()
+    }
+}
+
+#[cfg(feature = "aio")]
+impl From<Vec<u8>> for PackedCommand {
+    fn from(tail: Vec<u8>) -> Self {
+        Self {
+            pieces: Vec::new(),
+            tail,
+        }
     }
 }
 

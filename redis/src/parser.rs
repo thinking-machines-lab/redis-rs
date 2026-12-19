@@ -387,6 +387,9 @@ mod aio_support {
         }
     }
 
+    /// Commands of at least this many bytes are written from their own allocation.
+    pub(crate) const MIN_LEN_TO_REUSE: usize = 8 * 1024;
+
     impl Encoder<Vec<u8>> for ValueCodec {
         type Error = RedisError;
         fn encode(&mut self, item: Vec<u8>, dst: &mut BytesMut) -> Result<(), Self::Error> {

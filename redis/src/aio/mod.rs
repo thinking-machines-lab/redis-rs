@@ -231,6 +231,7 @@ where
     Ok(())
 }
 
+mod command_framed;
 mod connection;
 pub(crate) use connection::connect_simple;
 pub use connection::transaction_async;
