@@ -359,10 +359,164 @@ mod aio_support {
     #[derive(Default)]
     pub struct ValueCodec {
         state: AnySendSyncPartialState,
+        // Whether `state` holds a reply that combine has started to parse.
+        combine_pending: bool,
+        // How many bytes of the current reply combine has consumed so far.
+        combine_len: usize,
+        // Set while a large bulk string reply is read into a buffer of its own.
+        large_reply: Option<LargeReply>,
+        // A completed large reply schedules a buffer release at the first reply boundary with
+        // less than `MIN_LEN_TO_REUSE` bytes buffered; until then the buffer holds the replies
+        // that followed, as with back-to-back large arrays.
+        release_pending: bool,
+    }
+
+    /// The longest bulk string Redis stores (`proto-max-bulk-len`'s default). A reply's buffer is
+    /// sized from its header up to this length; a header that announces more is not trusted, and
+    /// the buffer grows with the bytes that arrive instead.
+    pub(crate) const MAX_LEN_TO_RESERVE: usize = 512 * 1024 * 1024;
+
+    /// A top-level bulk string reply of at least [`MIN_LEN_TO_REUSE`] bytes, read into a buffer
+    /// that stands in for the read buffer until it becomes the reply's value.
+    struct LargeReply {
+        // The connection's read buffer, set aside with any bytes that followed the header.
+        read_buffer: BytesMut,
+        // The length of the payload, without the trailing CRLF.
+        len: usize,
+    }
+
+    impl LargeReply {
+        /// Swaps `bytes`, which starts with the reply's header of `header_len` bytes, for the
+        /// reply's own buffer.
+        fn start(bytes: &mut BytesMut, header_len: usize, len: usize) -> Self {
+            let end = len + 2;
+            let arrived = (bytes.len() - header_len).min(end);
+            let capacity = if len <= MAX_LEN_TO_RESERVE {
+                end
+            } else {
+                arrived.max(MIN_LEN_TO_REUSE)
+            };
+            let mut reply = BytesMut::with_capacity(capacity);
+            reply.extend_from_slice(&bytes[header_len..header_len + arrived]);
+            bytes.advance(header_len + arrived);
+            let read_buffer = std::mem::replace(bytes, reply);
+            Self { read_buffer, len }
+        }
+
+        /// Returns the reply once `bytes` holds all of it, or the error once a byte after the
+        /// payload is not the CRLF, and puts the read buffer back.
+        fn finish(self, bytes: &mut BytesMut) -> RedisResult<Value> {
+            let Self {
+                mut read_buffer,
+                len,
+            } = self;
+            let crlf = bytes.get(len..len + 2) == Some(&b"\r\n"[..]);
+            read_buffer.extend_from_slice(bytes.get(len + 2..).unwrap_or_default());
+            bytes.truncate(len);
+            let payload = std::mem::replace(bytes, read_buffer);
+            if !crlf {
+                fail!(ParsingError::from("Expected CRLF after a bulk string"));
+            }
+            Ok(Value::BulkString(payload.into()))
+        }
+    }
+
+    /// What the start of the buffer says about the next reply.
+    enum NextReply {
+        /// A bulk string with a payload of at least [`MIN_LEN_TO_REUSE`] bytes.
+        Large { header_len: usize, len: usize },
+        /// A bulk string whose header hasn't fully arrived.
+        Unknown,
+        /// Anything else, including malformed headers, which combine reports.
+        Other,
+    }
+
+    // Longer than any well-formed bulk string header.
+    const MAX_HEADER_LEN: usize = 32;
+
+    fn next_reply(bytes: &[u8]) -> NextReply {
+        if bytes.first() != Some(&b'$') {
+            return NextReply::Other;
+        }
+        // A length of at least `MIN_LEN_TO_REUSE` has at least four digits.
+        const _: () = assert!(MIN_LEN_TO_REUSE >= 1000);
+        match bytes.get(1..5) {
+            None if bytes[1..].iter().all(u8::is_ascii_digit) => return NextReply::Unknown,
+            None => return NextReply::Other,
+            Some(digits) if !digits.iter().all(u8::is_ascii_digit) => return NextReply::Other,
+            Some(_) => {}
+        }
+        let header = &bytes[..bytes.len().min(MAX_HEADER_LEN)];
+        let Some(line_len) = header.windows(2).position(|w| w == b"\r\n") else {
+            return if header.len() < MAX_HEADER_LEN {
+                NextReply::Unknown
+            } else {
+                NextReply::Other
+            };
+        };
+        // Parsed as combine does, which rejects lengths that don't fit an i64.
+        let len = str::from_utf8(&header[1..line_len])
+            .ok()
+            .and_then(|len| len.trim().parse::<i64>().ok())
+            .and_then(|len| usize::try_from(len).ok());
+        match len {
+            // `len + 2`, the payload with its CRLF, must fit a `usize`.
+            Some(len) if len >= MIN_LEN_TO_REUSE && len.checked_add(2).is_some() => {
+                NextReply::Large {
+                    header_len: line_len + 2,
+                    len,
+                }
+            }
+            _ => NextReply::Other,
+        }
     }
 
     impl ValueCodec {
         fn decode_stream(&mut self, bytes: &mut BytesMut, eof: bool) -> RedisResult<Option<Value>> {
+            let reply = self.decode_reply(bytes, eof)?;
+            let between_replies = self.large_reply.is_none() && !self.combine_pending;
+            if self.release_pending && between_replies && bytes.len() < MIN_LEN_TO_REUSE {
+                release_read_buffer(bytes);
+                self.release_pending = false;
+            }
+            Ok(reply)
+        }
+
+        fn decode_reply(&mut self, bytes: &mut BytesMut, eof: bool) -> RedisResult<Option<Value>> {
+            if self.large_reply.is_none() && !self.combine_pending {
+                match next_reply(bytes) {
+                    NextReply::Large { header_len, len } => {
+                        self.large_reply = Some(LargeReply::start(bytes, header_len, len));
+                    }
+                    NextReply::Unknown if !eof => return Ok(None),
+                    _ => {}
+                }
+            }
+            let Some(large_reply) = self.large_reply.take() else {
+                return self.decode_with_combine(bytes, eof);
+            };
+            // Like combine, reject a wrong first byte of the CRLF without waiting for the second.
+            if bytes.len() >= large_reply.len + 2
+                || bytes.get(large_reply.len).is_some_and(|&b| b != b'\r')
+            {
+                // Unconditional: `capacity()` can't tell an oversized buffer after `advance`, and
+                // `finish` may grow the read buffer with the bytes that followed the reply.
+                self.release_pending = true;
+                return large_reply.finish(bytes).map(Some);
+            }
+            if eof {
+                *bytes = large_reply.read_buffer;
+                fail!(ParsingError::from("Connection closed inside a bulk string"));
+            }
+            self.large_reply = Some(large_reply);
+            Ok(None)
+        }
+
+        fn decode_with_combine(
+            &mut self,
+            bytes: &mut BytesMut,
+            eof: bool,
+        ) -> RedisResult<Option<Value>> {
             let (opt, removed_len) = {
                 let buffer = &bytes[..];
                 let mut stream =
@@ -379,15 +533,28 @@ mod aio_support {
                 }
             };
 
+            // Once combine has started a reply, it holds it until it returns it, even across calls
+            // with an empty buffer.
+            self.combine_pending = opt.is_none() && (self.combine_pending || !bytes.is_empty());
+            self.combine_len += removed_len;
             bytes.advance(removed_len);
-            match opt {
-                Some(result) => Ok(Some(result)),
-                None => Ok(None),
+            if opt.is_some() && std::mem::take(&mut self.combine_len) >= MIN_LEN_TO_REUSE {
+                self.release_pending = true;
             }
+            Ok(opt)
         }
     }
 
-    /// Commands of at least this many bytes are written from their own allocation.
+    /// Replaces the read buffer, which holds less than [`MIN_LEN_TO_REUSE`] bytes, with one of
+    /// that size, the size `Framed` starts with.
+    fn release_read_buffer(bytes: &mut BytesMut) {
+        let mut read_buffer = BytesMut::with_capacity(MIN_LEN_TO_REUSE);
+        read_buffer.extend_from_slice(bytes);
+        *bytes = read_buffer;
+    }
+
+    /// The size from which commands, `Bytes` arguments and replies count as large, and are kept
+    /// out of the connection's buffers or have them released afterwards.
     pub(crate) const MIN_LEN_TO_REUSE: usize = 8 * 1024;
 
     impl Encoder<Vec<u8>> for ValueCodec {
@@ -712,6 +879,461 @@ mod tests {
         match parse_redis_value(&ba) {
             Ok(_) => panic!("Expected ParseError"),
             Err(e) => assert_matches!(e.kind(), ErrorKind::Parse),
+        }
+    }
+
+    #[cfg(feature = "aio")]
+    mod large_replies {
+        use super::*;
+        use bytes::{BufMut, BytesMut};
+        use futures::StreamExt;
+        use rstest::rstest;
+        use tokio_util::codec::{Decoder, FramedRead};
+
+        // Large enough to tell a buffer that kept a payload from one that didn't.
+        const LARGE: usize = 256 * 1024;
+
+        fn payload(len: usize, seed: u8) -> Vec<u8> {
+            (0..len).map(|i| (i as u8).wrapping_add(seed)).collect()
+        }
+
+        fn bulk(payload: &[u8]) -> Vec<u8> {
+            [
+                format!("${}\r\n", payload.len()).as_bytes(),
+                payload,
+                b"\r\n",
+            ]
+            .concat()
+        }
+
+        /// Large payloads at the top level and in arrays, around small replies.
+        fn replies() -> (Vec<u8>, Vec<Value>) {
+            let a = payload(LARGE, 0);
+            let b = payload(MIN_LEN_TO_REUSE, 1);
+            let c = payload(MIN_LEN_TO_REUSE - 1, 2);
+            let wire = [
+                &b"+OK\r\n"[..],
+                &bulk(&a),
+                b":1\r\n",
+                b"*3\r\n",
+                &bulk(&b),
+                b"$-1\r\n",
+                &bulk(&a),
+                &bulk(&c),
+                &bulk(&b),
+                b"$5\r\nhello\r\n",
+            ]
+            .concat();
+            let values = vec![
+                Value::Okay,
+                Value::BulkString(a.clone()),
+                Value::Int(1),
+                Value::Array(vec![
+                    Value::BulkString(b.clone()),
+                    Value::Nil,
+                    Value::BulkString(a),
+                ]),
+                Value::BulkString(c),
+                Value::BulkString(b),
+                Value::BulkString(b"hello".to_vec()),
+            ];
+            (wire, values)
+        }
+
+        /// A socket that returns at most `chunk` bytes per read.
+        struct ChunkedReader {
+            data: Vec<u8>,
+            pos: usize,
+            chunk: usize,
+        }
+
+        impl tokio::io::AsyncRead for ChunkedReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let len = self
+                    .chunk
+                    .min(buf.remaining())
+                    .min(self.data.len() - self.pos);
+                let pos = self.pos;
+                buf.put_slice(&self.data[pos..pos + len]);
+                self.pos += len;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        /// The capacity of the allocation behind `buffer`. `capacity` leaves out what was
+        /// `advance`d past until a reserve takes it back, as `Framed` does before each read.
+        fn allocated(buffer: &mut BytesMut) -> usize {
+            buffer.reserve(1);
+            buffer.capacity()
+        }
+
+        /// Feeds `wire` to the codec as `Framed` does, `chunk` bytes per read, and returns the
+        /// values with the largest capacity the buffer had while decoding each.
+        fn decode_all(wire: &[u8], chunk: usize) -> Vec<(Value, usize)> {
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::with_capacity(MIN_LEN_TO_REUSE);
+            let mut pos = 0;
+            let mut decoded = Vec::new();
+            let mut largest = 0;
+            loop {
+                while let Some(value) = codec.decode(&mut buffer).unwrap() {
+                    decoded.push((value, largest));
+                    largest = allocated(&mut buffer);
+                }
+                if pos == wire.len() {
+                    break;
+                }
+                buffer.reserve(1);
+                let len = chunk
+                    .min(buffer.capacity() - buffer.len())
+                    .min(wire.len() - pos);
+                buffer.put_slice(&wire[pos..pos + len]);
+                pos += len;
+                largest = largest.max(buffer.capacity());
+            }
+            assert!(buffer.is_empty());
+            decoded
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn read_buffer_does_not_keep_large_replies(
+            #[values(1, 1000, LARGE + 7, usize::MAX)] chunk: usize,
+        ) {
+            let (wire, expected) = replies();
+            let reader = ChunkedReader {
+                data: wire,
+                pos: 0,
+                chunk,
+            };
+            let mut framed = FramedRead::new(reader, ValueCodec::default());
+            for value in expected {
+                assert_eq!(framed.next().await.unwrap().unwrap(), value);
+                if framed.read_buffer().len() < MIN_LEN_TO_REUSE {
+                    assert!(allocated(framed.read_buffer_mut()) <= 2 * MIN_LEN_TO_REUSE);
+                }
+            }
+            assert!(framed.next().await.is_none());
+        }
+
+        /// A large payload inside an array grows the read buffer while it is parsed, and the
+        /// buffer is released once the array is complete.
+        #[rstest]
+        fn read_buffer_grows_for_large_payload_in_array_and_is_released(
+            #[values(1000, usize::MAX)] chunk: usize,
+        ) {
+            let a = payload(LARGE, 0);
+            let wire = [&b"*1\r\n"[..], &bulk(&a), b"+OK\r\n"].concat();
+            let decoded = decode_all(&wire, chunk);
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded[0].0, Value::Array(vec![Value::BulkString(a)]));
+            assert!(decoded[0].1 >= LARGE);
+            assert_eq!(decoded[1].0, Value::Okay);
+            assert!(decoded[1].1 <= 2 * MIN_LEN_TO_REUSE);
+        }
+
+        /// Small replies that arrived in the same read as the end of a large one are parsed from
+        /// the buffer that holds them, which is released once they are.
+        #[test]
+        fn read_buffer_is_released_after_replies_that_followed_large_one() {
+            let a = payload(LARGE, 0);
+            let wire = [&b"*1\r\n"[..], &bulk(&a), &b"+OK\r\n".repeat(20_000)].concat();
+            let decoded = decode_all(&wire, usize::MAX);
+            assert_eq!(decoded.len(), 20_001);
+            assert!(decoded[1].1 > 4 * MIN_LEN_TO_REUSE);
+            assert!(decoded.last().unwrap().1 <= 2 * MIN_LEN_TO_REUSE);
+        }
+
+        /// A large reply that starts in the read that ends a large array is read into its own
+        /// buffer, and the read buffer is still released afterwards.
+        #[test]
+        fn read_buffer_is_released_after_large_reply_that_followed_large_array() {
+            let b = payload(4 * LARGE, 1);
+            let wire = [&b"*1\r\n"[..], &bulk(&payload(LARGE, 0)), &bulk(&b)].concat();
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::with_capacity(MIN_LEN_TO_REUSE);
+            let mut pos = 0;
+            let mut decoded = Vec::new();
+            while pos < wire.len() {
+                buffer.reserve(1);
+                let len = (buffer.capacity() - buffer.len()).min(wire.len() - pos);
+                buffer.put_slice(&wire[pos..pos + len]);
+                pos += len;
+                while let Some(value) = codec.decode(&mut buffer).unwrap() {
+                    decoded.push(value);
+                }
+            }
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded[1], Value::BulkString(b));
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            assert!(allocated(&mut buffer) <= 2 * MIN_LEN_TO_REUSE);
+        }
+
+        /// Back-to-back large arrays keep the read buffer that holds them, and it is released at
+        /// the first reply boundary with less than `MIN_LEN_TO_REUSE` bytes buffered.
+        #[test]
+        fn read_buffer_is_kept_while_large_arrays_are_buffered() {
+            let array = [&b"*1\r\n"[..], &bulk(&payload(LARGE, 0))].concat();
+            let wire = [&array[..], &array, &array, b"+OK\r\n"].concat();
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::with_capacity(wire.len());
+            let allocation = buffer.as_ptr();
+            buffer.put_slice(&wire);
+            for _ in 0..2 {
+                assert!(matches!(
+                    codec.decode(&mut buffer).unwrap(),
+                    Some(Value::Array(_))
+                ));
+                assert_eq!(
+                    buffer.as_ptr(),
+                    allocation.wrapping_add(wire.len() - buffer.len())
+                );
+            }
+            assert!(matches!(
+                codec.decode(&mut buffer).unwrap(),
+                Some(Value::Array(_))
+            ));
+            assert_eq!(allocated(&mut buffer), MIN_LEN_TO_REUSE);
+            assert_eq!(codec.decode(&mut buffer).unwrap(), Some(Value::Okay));
+        }
+
+        /// Small replies leave the read buffer as it is, however large it has grown.
+        #[test]
+        fn read_buffer_is_kept_for_small_replies() {
+            let wire = b"+OK\r\n".repeat(20_000);
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::with_capacity(wire.len());
+            let allocation = buffer.as_ptr();
+            buffer.put_slice(&wire);
+            while codec.decode(&mut buffer).unwrap().is_some() {}
+            assert!(buffer.is_empty());
+            assert_eq!(allocated(&mut buffer), wire.len());
+            assert_eq!(buffer.as_ptr(), allocation);
+        }
+
+        /// A large top-level bulk string is read into a buffer of exactly its size, which becomes
+        /// the value, and the read buffer is released afterwards.
+        #[test]
+        fn large_reply_is_read_into_its_own_buffer() {
+            let a = payload(LARGE, 0);
+            let reply = bulk(&a);
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::with_capacity(4 * MIN_LEN_TO_REUSE);
+            let read_buffer = buffer.as_ptr();
+            buffer.put_slice(&reply[..MIN_LEN_TO_REUSE]);
+
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            let own_buffer = buffer.as_ptr();
+            assert_ne!(own_buffer, read_buffer);
+            assert_eq!(buffer.capacity(), LARGE + 2);
+
+            buffer.put_slice(&reply[MIN_LEN_TO_REUSE..]);
+            let Some(Value::BulkString(value)) = codec.decode(&mut buffer).unwrap() else {
+                panic!("expected a bulk string");
+            };
+            assert_eq!(value, a);
+            assert_eq!(value.as_ptr(), own_buffer);
+            assert_eq!(allocated(&mut buffer), MIN_LEN_TO_REUSE);
+            buffer.put_slice(b"+OK\r\n");
+            assert_eq!(codec.decode(&mut buffer).unwrap(), Some(Value::Okay));
+        }
+
+        #[test]
+        fn longest_length_reserves_the_reply() {
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::from(format!("${MAX_LEN_TO_RESERVE}\r\nabc").as_bytes());
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            assert_eq!(buffer.capacity(), MAX_LEN_TO_RESERVE + 2);
+        }
+
+        /// A header that announces more than Redis stores reserves room for what arrived only,
+        /// at the top level and in an array.
+        #[rstest]
+        fn huge_length_reserves_only_what_arrived(
+            #[values("", "*1\r\n", "*2\r\n:1\r\n")] prefix: &str,
+            #[values(600_000_000, 9_000_000_000_000_000_000)] len: u64,
+        ) {
+            let mut codec = ValueCodec::default();
+            let wire = [prefix.as_bytes(), format!("${len}\r\n").as_bytes(), b"abc"].concat();
+            let mut buffer = BytesMut::from(&wire[..]);
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            assert!(allocated(&mut buffer) <= 2 * MIN_LEN_TO_REUSE);
+            assert_matches!(codec.decode_eof(&mut buffer), Err(_));
+        }
+
+        /// A large reply cut short by the end of the stream is an error, and leaves the read
+        /// buffer in place.
+        #[rstest]
+        fn large_reply_cut_short(#[values("", "*1\r\n")] prefix: &str) {
+            let a = payload(LARGE, 0);
+            let wire = [prefix.as_bytes(), &bulk(&a)].concat();
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::with_capacity(MIN_LEN_TO_REUSE);
+            let read_buffer = buffer.as_ptr();
+            buffer.put_slice(&wire[..MIN_LEN_TO_REUSE]);
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            buffer.put_slice(&wire[MIN_LEN_TO_REUSE..wire.len() / 2]);
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            assert_matches!(codec.decode_eof(&mut buffer), Err(_));
+            if prefix.is_empty() {
+                assert_eq!(allocated(&mut buffer), MIN_LEN_TO_REUSE);
+                assert_eq!(buffer.as_ptr(), read_buffer);
+            }
+        }
+
+        /// A large reply followed by anything but its CRLF is an error as soon as the wrong byte
+        /// arrives, as with combine, and leaves the read buffer in place.
+        #[rstest]
+        fn large_reply_with_wrong_crlf(
+            #[values(MIN_LEN_TO_REUSE, LARGE)] len: usize,
+            #[values("X", "\rX", "\r")] end: &str,
+        ) {
+            let wire = [
+                format!("${len}\r\n").as_bytes(),
+                &payload(len, 0),
+                end.as_bytes(),
+            ]
+            .concat();
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::with_capacity(MIN_LEN_TO_REUSE);
+            buffer.put_slice(&wire[..MIN_LEN_TO_REUSE]);
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            buffer.put_slice(&wire[MIN_LEN_TO_REUSE..]);
+            if end == "\r" {
+                assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            } else {
+                assert_matches!(codec.decode(&mut buffer), Err(_));
+                assert_eq!(allocated(&mut buffer), MIN_LEN_TO_REUSE);
+            }
+        }
+
+        /// A large bulk string inside an array, cut right before its header, with a call on an
+        /// empty buffer in between, stays part of the array.
+        #[rstest]
+        fn array_cut_before_large_element(#[values(false, true)] eof: bool) {
+            let a = payload(LARGE, 0);
+            let wire = [&b"*2\r\n:1\r\n"[..], &bulk(&a), b"+OK\r\n"].concat();
+            let cut = b"*2\r\n:1\r\n".len();
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::from(&wire[..cut]);
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            assert!(buffer.is_empty());
+            assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+            buffer.put_slice(&wire[cut..]);
+            let decode = |codec: &mut ValueCodec, buffer: &mut BytesMut| {
+                if eof {
+                    codec.decode_eof(buffer)
+                } else {
+                    codec.decode(buffer)
+                }
+            };
+            assert_eq!(
+                decode(&mut codec, &mut buffer).unwrap(),
+                Some(Value::Array(vec![Value::Int(1), Value::BulkString(a)]))
+            );
+            assert_eq!(decode(&mut codec, &mut buffer).unwrap(), Some(Value::Okay));
+        }
+
+        /// The codec, fed replies cut at arbitrary points and with calls on an empty buffer in
+        /// between, returns what combine returns for each reply on its own.
+        #[test]
+        fn codec_decodes_like_combine() {
+            // Payloads that look like the headers the codec looks for.
+            fn payload_of(len: usize) -> Vec<u8> {
+                b"$12345\r\n*1\r\n"
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(len)
+                    .collect()
+            }
+
+            fn reply(kind: u8, size: u16) -> Vec<u8> {
+                let large = MIN_LEN_TO_REUSE - 1 + usize::from(size) * 2;
+                match kind % 9 {
+                    0 => bulk(&payload_of(usize::from(size) % 100)),
+                    1 => bulk(&payload_of(large)),
+                    2 => [
+                        &b"*3\r\n"[..],
+                        &bulk(&payload_of(large)),
+                        b":7\r\n",
+                        &bulk(b"x"),
+                    ]
+                    .concat(),
+                    3 => b":-12\r\n".to_vec(),
+                    4 => b"$-1\r\n".to_vec(),
+                    5 => b"+OK\r\n".to_vec(),
+                    6 => b"-ERR oops\r\n".to_vec(),
+                    7 => [&b"%1\r\n+k\r\n"[..], &bulk(&payload_of(large))].concat(),
+                    _ => [&b"*1\r\n*1\r\n"[..], &bulk(&payload_of(large))].concat(),
+                }
+            }
+
+            fn prop(replies: Vec<(u8, u16)>, reads: Vec<u16>) -> bool {
+                let replies: Vec<Vec<u8>> =
+                    replies.iter().take(12).map(|&(k, s)| reply(k, s)).collect();
+                let expected: Vec<Value> = replies
+                    .iter()
+                    .map(|reply| parse_redis_value(reply).unwrap())
+                    .collect();
+                let wire = replies.concat();
+                let mut reads = reads
+                    .iter()
+                    .map(|&n| usize::from(n) + 1)
+                    .chain(std::iter::repeat(usize::MAX));
+                let mut codec = ValueCodec::default();
+                let mut buffer = BytesMut::with_capacity(MIN_LEN_TO_REUSE);
+                let mut decoded = Vec::new();
+                let mut pos = 0;
+                while pos < wire.len() {
+                    buffer.reserve(1);
+                    let len = reads
+                        .next()
+                        .unwrap()
+                        .min(buffer.capacity() - buffer.len())
+                        .min(wire.len() - pos);
+                    buffer.put_slice(&wire[pos..pos + len]);
+                    pos += len;
+                    while let Some(value) = codec.decode(&mut buffer).unwrap() {
+                        decoded.push(value);
+                    }
+                    assert_eq!(codec.decode(&mut buffer).unwrap(), None);
+                }
+                assert_eq!(codec.decode_eof(&mut buffer).unwrap(), None);
+                decoded == expected
+            }
+
+            quickcheck::QuickCheck::new()
+                .tests(200)
+                .quickcheck(prop as fn(Vec<(u8, u16)>, Vec<u16>) -> bool);
+        }
+
+        #[rstest]
+        fn short_malformed_header_is_an_error_at_once(
+            #[values("$\r\n", "$x\r\n", "-ERR\r\n$-\r\n")] wire: &str,
+        ) {
+            let mut codec = ValueCodec::default();
+            let mut buffer = BytesMut::from(wire.as_bytes());
+            let result = loop {
+                match codec.decode(&mut buffer) {
+                    Ok(Some(_)) => continue,
+                    other => break other,
+                }
+            };
+            assert_matches!(result, Err(_));
+        }
+
+        /// A bulk string header split across reads is only parsed once it is complete.
+        #[test]
+        fn header_split_across_reads() {
+            let a = payload(LARGE, 0);
+            let reply = bulk(&a);
+            let decoded = decode_all(&reply, 1);
+            assert_eq!(decoded, vec![(Value::BulkString(a), LARGE + 2)]);
         }
     }
 }

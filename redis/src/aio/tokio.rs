@@ -122,12 +122,30 @@ impl AsyncRead for Tokio {
     ) -> Poll<io::Result<()>> {
         match &mut *self {
             Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
-            #[cfg(any(feature = "tokio-native-tls-comp", feature = "tokio-rustls-comp"))]
+            #[cfg(feature = "tokio-rustls-comp")]
             Self::TcpTls(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")))]
+            Self::TcpTls(r) => poll_read_capped(Pin::new(r), cx, buf),
             #[cfg(unix)]
             Self::Unix(r) => Pin::new(r).poll_read(cx, buf),
         }
     }
+}
+
+/// Reads at most [`super::MAX_READ_LEN`] bytes into `buf`, for a reader that initializes all of
+/// the buffer it is given, as `tokio-native-tls` does.
+#[cfg(all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")))]
+fn poll_read_capped<R: AsyncRead>(
+    reader: Pin<&mut R>,
+    cx: &mut task::Context,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    let len = buf.remaining().min(super::MAX_READ_LEN);
+    let mut limited = ReadBuf::new(buf.initialize_unfilled_to(len));
+    futures_util::ready!(reader.poll_read(cx, &mut limited))?;
+    let n = limited.filled().len();
+    buf.advance(n);
+    Poll::Ready(Ok(()))
 }
 
 impl RedisRuntime for Tokio {
@@ -208,10 +226,56 @@ impl RedisRuntime for Tokio {
     fn boxed(self) -> Pin<Box<dyn AsyncStream + Send + Sync>> {
         match self {
             Self::Tcp(x) => Box::pin(x),
-            #[cfg(any(feature = "tokio-native-tls-comp", feature = "tokio-rustls-comp"))]
+            #[cfg(feature = "tokio-rustls-comp")]
             Self::TcpTls(x) => Box::pin(x),
+            // Kept wrapped, so that reads go through `poll_read_capped`.
+            #[cfg(all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp")))]
+            Self::TcpTls(x) => Box::pin(Self::TcpTls(x)),
             #[cfg(unix)]
             Self::Unix(x) => Box::pin(x),
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "tokio-native-tls-comp",
+    not(feature = "tokio-rustls-comp")
+))]
+mod tests {
+    use super::*;
+    use std::mem::MaybeUninit;
+
+    /// Fills whatever it is given and records how much that was.
+    struct FillAll(Vec<usize>);
+
+    impl AsyncRead for FillAll {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut task::Context,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0.push(buf.remaining());
+            let n = buf.remaining();
+            buf.put_slice(&vec![7; n]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn capped_read_fills_at_most_max_read_len() {
+        let mut storage = vec![MaybeUninit::<u8>::uninit(); 3 * super::super::MAX_READ_LEN];
+        let mut buf = ReadBuf::uninit(&mut storage);
+        buf.put_slice(b"ab");
+        let mut reader = FillAll(Vec::new());
+        let mut cx = task::Context::from_waker(futures_util::task::noop_waker_ref());
+        for _ in 0..4 {
+            assert!(poll_read_capped(Pin::new(&mut reader), &mut cx, &mut buf).is_ready());
+        }
+        let max = super::super::MAX_READ_LEN;
+        assert_eq!(reader.0, [max, max, max - 2, 0]);
+        assert_eq!(&buf.filled()[..2], b"ab");
+        assert_eq!(buf.filled().len(), 3 * max);
+        assert!(buf.filled()[2..].iter().all(|&b| b == 7));
     }
 }

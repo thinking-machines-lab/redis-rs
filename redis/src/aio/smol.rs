@@ -94,10 +94,11 @@ where
         cx: &mut core::task::Context,
         buf: &mut ReadBuf<'_>,
     ) -> std::task::Poll<Result<(), tokio::io::Error>> {
+        let len = buf.remaining().min(super::MAX_READ_LEN);
         let n = ready!(smol::prelude::AsyncRead::poll_read(
             self.project().inner,
             cx,
-            buf.initialize_unfilled()
+            buf.initialize_unfilled_to(len)
         ))?;
         buf.advance(n);
         std::task::Poll::Ready(Ok(()))

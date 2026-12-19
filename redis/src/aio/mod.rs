@@ -25,6 +25,14 @@ mod monitor;
 #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
 use crate::connection::TlsConnParams;
 
+/// The most of a read buffer handed to a transport that initializes it before reading: a fresh
+/// `ReadBuf` on every poll can span all of a large reply's remaining bytes.
+#[cfg(any(
+    feature = "smol-comp",
+    all(feature = "tokio-native-tls-comp", not(feature = "tokio-rustls-comp"))
+))]
+const MAX_READ_LEN: usize = 64 * 1024;
+
 /// Enables the smol compatibility
 #[cfg(feature = "smol-comp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "smol-comp")))]
