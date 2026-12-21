@@ -48,7 +48,7 @@ pub struct ConnectionManagerConfig {
     pub(crate) cache_config: Option<crate::caching::CacheConfig>,
     pipeline_buffer_size: Option<usize>,
     concurrency_limit: Option<usize>,
-    codec_buffer_trim_threshold: Option<Option<NonZeroUsize>>,
+    codec_buffer_trim_threshold: Option<NonZeroUsize>,
     /// Flush threshold for the outbound write buffer; see [`AsyncConnectionConfig::set_write_backpressure_boundary`].
     write_backpressure_boundary: Option<usize>,
     /// Optional credentials provider for dynamic authentication (e.g., token-based authentication)
@@ -286,7 +286,7 @@ impl ConnectionManagerConfig {
     ///
     /// See [`AsyncConnectionConfig::set_codec_buffer_trim_threshold`] for details.
     pub fn set_codec_buffer_trim_threshold(mut self, threshold: Option<NonZeroUsize>) -> Self {
-        self.codec_buffer_trim_threshold = Some(threshold);
+        self.codec_buffer_trim_threshold = threshold;
         self
     }
 
@@ -504,9 +504,7 @@ impl ConnectionManager {
             .set_response_timeout(config.response_timeout);
         connection_config.pipeline_buffer_size = config.pipeline_buffer_size;
         connection_config.concurrency_limit = config.concurrency_limit;
-        if let Some(threshold) = config.codec_buffer_trim_threshold {
-            connection_config = connection_config.set_codec_buffer_trim_threshold(threshold);
-        }
+        connection_config.codec_buffer_trim_threshold = config.codec_buffer_trim_threshold;
         connection_config.write_backpressure_boundary = config.write_backpressure_boundary;
 
         #[cfg(feature = "cache-aio")]
