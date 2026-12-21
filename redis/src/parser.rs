@@ -380,6 +380,15 @@ mod aio_support {
             }))
         }
 
+        /// Unchecked, so that tests and fuzzing can trim small buffers.
+        fn with_exact_threshold(threshold: NonZeroUsize) -> Self {
+            Self(Some(Trim {
+                threshold,
+                large_read: false,
+                large_write: false,
+            }))
+        }
+
         fn note_read_buffer(&mut self, buf: &BytesMut) {
             if let Some(trim) = &mut self.0 {
                 trim.large_read |= buf.len() > trim.threshold.get();
@@ -435,6 +444,17 @@ mod aio_support {
         pub(crate) fn with_trim_threshold(threshold: Option<NonZeroUsize>) -> Self {
             Self {
                 trim: TrimCheck::new(threshold),
+                ..Self::default()
+            }
+        }
+
+        /// A codec that trims every buffer that held more than `threshold`
+        /// bytes, for differential tests and fuzzing. Unlike
+        /// `with_trim_threshold`, small thresholds are kept as they are.
+        #[doc(hidden)]
+        pub fn trim_above(threshold: NonZeroUsize) -> Self {
+            Self {
+                trim: TrimCheck::with_exact_threshold(threshold),
                 ..Self::default()
             }
         }
@@ -675,6 +695,80 @@ mod tests {
             assert!(codec.trim.replace_drained_write(true, 0).is_none());
             encode_and_drain(&mut codec, &mut buf, REPLACEMENT_CODEC_BUFFER + 1);
             assert!(codec.trim.replace_drained_write(true, 0).is_some());
+        }
+
+        /// Decodes `wire` in reads of the given sizes, finishing with
+        /// `decode_eof`, and returns every call's result.
+        fn decode_in_reads(
+            mut codec: ValueCodec,
+            wire: &[u8],
+            reads: &[usize],
+        ) -> Vec<Result<Option<Value>, String>> {
+            let mut buf = BytesMut::new();
+            let mut calls = Vec::new();
+            let mut rest = wire;
+            let mut reads = reads.iter().cycle();
+            loop {
+                let eof = rest.is_empty();
+                if !eof {
+                    let n = (*reads.next().unwrap()).clamp(1, rest.len());
+                    buf.extend_from_slice(&rest[..n]);
+                    rest = &rest[n..];
+                }
+                loop {
+                    let result = if eof {
+                        codec.decode_eof(&mut buf)
+                    } else {
+                        codec.decode(&mut buf)
+                    };
+                    let done = !matches!(result, Ok(Some(_)));
+                    calls.push(result.map_err(|err| err.to_string()));
+                    if done {
+                        break;
+                    }
+                }
+                if eof || calls.last().unwrap().is_err() {
+                    return calls;
+                }
+            }
+        }
+
+        /// Replacing the read buffer whenever it drains after holding more
+        /// than one byte must not change what is decoded, or on which call.
+        #[test]
+        fn trimming_changes_nothing_decoded() {
+            fn prop(frames: Vec<(u8, u16)>, reads: Vec<u8>, cut: u16) -> bool {
+                let mut wire = Vec::new();
+                for (kind, len) in frames.into_iter().take(6) {
+                    let len = usize::from(len % 3000);
+                    match kind % 5 {
+                        0 => {
+                            wire.extend_from_slice(format!("${len}\r\n").as_bytes());
+                            wire.extend(std::iter::repeat_n(b'x', len));
+                            wire.extend_from_slice(b"\r\n");
+                        }
+                        1 => wire.extend_from_slice(b"+OK\r\n"),
+                        2 => wire.extend_from_slice(b"-ERR no\r\n"),
+                        3 => wire
+                            .extend_from_slice(format!("*2\r\n:{len}\r\n$1\r\na\r\n").as_bytes()),
+                        _ => wire.extend_from_slice(format!(":{len}\r\n").as_bytes()),
+                    }
+                }
+                wire.truncate(wire.len().saturating_sub(usize::from(cut % 4)));
+                let reads: Vec<usize> = reads.iter().map(|&n| usize::from(n % 32) + 1).collect();
+                let reads = if reads.is_empty() {
+                    vec![wire.len()]
+                } else {
+                    reads
+                };
+                let want = decode_in_reads(ValueCodec::default(), &wire, &reads);
+                let got = decode_in_reads(ValueCodec::trim_above(NonZeroUsize::MIN), &wire, &reads);
+                assert_eq!(got, want, "{wire:?} in reads of {reads:?}");
+                true
+            }
+            quickcheck::QuickCheck::new()
+                .tests(5_000)
+                .quickcheck(prop as fn(Vec<(u8, u16)>, Vec<u8>, u16) -> bool);
         }
 
         #[test]
